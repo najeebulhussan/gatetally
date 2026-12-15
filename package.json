@@ -1,0 +1,15 @@
+{
+  "name": "gatetally",
+  "version": "0.1.0",
+  "description": "One required GitHub Actions check that accounts for every selected test",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "repository": "github:najeebulhussan/gatetally",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs && node tools/gatetally.mjs check",
+    "demo": "node tools/gatetally.mjs demo",
+    "sync": "node tools/gatetally.mjs sync"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "shared": ["Makefile", "package-lock.json", "infra/"],
+  "ignore": ["docs/", "README.md"],
+  "jobs": [
+    {
+      "id": "contracts",
+      "paths": ["packages/contracts/"],
+      "affects": ["api", "web"],
+      "run": "make test-contracts"
+    },
+    {
+      "id": "api",
+      "paths": ["services/api/"],
+      "affects": ["integration"],
+      "run": "make test-api"
+    },
+    {
+      "id": "web",
+      "paths": ["apps/web/"],
+      "run": "make test-web"
+    },
+    {
+      "id": "integration",
+      "paths": ["tests/integration/"],
+      "run": "make test-integration"
+    }
+  ]
+}
