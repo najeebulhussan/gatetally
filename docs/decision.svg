@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 274" width="1040" height="274" role="img" aria-labelledby="title desc">
+  <title id="title">GateTally verdict for a 4,182-file change</title>
+  <desc id="desc">The API change at path 4,182 requires the API tests. A skipped API job blocks the check. When API succeeds, the check passes. The web job can skip in either case.</desc>
+  <rect width="1040" height="274" rx="18" fill="#0c1622"/>
+  <path stroke="#27394a" d="M433 31v212M463 91h546M463 164h546"/>
+  <g font-family="Liberation Sans,Arial,sans-serif">
+    <g fill="#a4bbd0" font-size="15" font-weight="bold" letter-spacing="1.6">
+      <text x="32" y="44">EXAMPLE PULL REQUEST</text>
+      <text x="478" y="67">API</text>
+      <text x="656" y="67">WEB</text>
+      <text x="838" y="67">GATETALLY</text>
+    </g>
+    <text x="31" y="91" fill="#f0f6ff" font-size="35" font-weight="bold">4,182 changed paths</text>
+    <rect x="33" y="114" width="361" height="9" rx="4" fill="#32475c"/>
+    <rect x="389" y="111" width="6" height="15" rx="2" fill="#63e7c5"/>
+    <path d="M392 131v45h-13" stroke="#63e7c5" stroke-width="2" fill="none"/>
+    <g font-size="18" font-family="DejaVu Sans Mono,monospace">
+      <text x="33" y="155" fill="#abc0d5">4,181 docs files</text>
+      <text x="33" y="190" fill="#78edd1">services/api/billing.js</text>
+    </g>
+    <text x="33" y="234" fill="#e8f3fe" font-size="19">Only the API tests need to run.</text>
+    <g font-size="22" fill="#bed0e2">
+      <text x="478" y="136" fill="#ffafaa">Skipped</text>
+      <text x="478" y="210" fill="#79e8ca">Passed</text>
+      <text x="656" y="136">Skipped</text>
+      <text x="656" y="210">Skipped</text>
+    </g>
+    <rect x="833" y="105" width="154" height="45" rx="8" fill="#412634"/>
+    <rect x="833" y="179" width="154" height="45" rx="8" fill="#103e38"/>
+    <g stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path stroke="#ffaaa3" d="M858 121l13 13m0-13-13 13"/>
+      <path stroke="#65e8bc" d="M856 201l6 6 12-13"/>
+    </g>
+    <g font-size="19" font-weight="bold" letter-spacing="1">
+      <text x="888" y="134" fill="#ffb5b3">BLOCK</text>
+      <text x="888" y="208" fill="#7bf2ce">PASS</text>
+    </g>
+  </g>
+</svg>
