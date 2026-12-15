@@ -26,7 +26,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, copyFileSync, constants, existsSync, mkdirSync, readFileSync,
   realpathSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -83,7 +83,7 @@ export function validate(policy) {
   paths(ignore, 'ignore');
   if (push !== undefined) {
     assert(typeof push === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(push) &&
-      !/\.\.|\/\/|[/.]$/.test(push), 'push must name one literal branch');
+      !/\.\.|\/\/|\/\.|\.lock(\/|$)|[/.]$/.test(push), 'push must name one literal branch');
   }
   assert(Array.isArray(jobs) && jobs.length > 0 && jobs.length <= 64,
     'Define between 1 and 64 jobs');
@@ -165,6 +165,14 @@ function git(args) {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout);
 }
 
+function changedFiles(from, to) {
+  // Disabling rename detection keeps both the removed and the added path.
+  const data = git(['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff',
+    '--no-textconv', '--ignore-submodules=none', from, to, '--']);
+  assert(!data || data.endsWith('\0'), 'Incomplete diff');
+  return data ? data.slice(0, -1).split('\0') : [];
+}
+
 export function diff(base, head = 'HEAD', direct = false) {
   const source = direct ? 'direct diff' : 'merge-base diff';
   try {
@@ -179,14 +187,38 @@ export function diff(base, head = 'HEAD', direct = false) {
       if (bases.length !== 1) return { source, files: [], fallback: 'ambiguous merge base' };
       from = bases[0];
     }
-    // Disabling rename detection keeps both the removed and the added path.
-    const data = git(['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff',
-      '--no-textconv', '--ignore-submodules=none', from, to, '--']);
-    assert(!data || data.endsWith('\0'), 'Incomplete diff');
-    return { source, files: data ? data.slice(0, -1).split('\0') : [] };
+    return { source, files: changedFiles(from, to) };
   } catch {
     return { source, files: [], fallback: 'incomplete or unreadable Git comparison' };
   }
+}
+
+// Compare historical trees without executing old scripts or changing the working tree.
+export function replay(policy, count = 20) {
+  assert(Number.isInteger(count) && count > 0 && count <= 500, '--last must be an integer from 1 to 500');
+  assert(git(['rev-parse', '--is-shallow-repository']).trim() === 'false',
+    'Replay needs a full clone.');
+  const commits = git(['rev-list', '--first-parent', '--max-count=' + (count + 1), 'HEAD'])
+    .trim().split('\n');
+  assert(commits.length > 1, 'Replay needs at least two commits.');
+  let scheduled = 0;
+  const rows = commits.slice(0, -1).map((sha, index) => {
+    const files = changedFiles(commits[index + 1], sha);
+    const { selected, full, changed } = plan(policy, { files });
+    scheduled += selected.length;
+    return { sha, changed, selected, full };
+  });
+  const potential = rows.length * policy.jobs.length;
+  return { comparisons: rows.length, scheduled, skipped: potential - scheduled, potential, rows };
+}
+
+function showReplay(summary) {
+  console.log('Current rules on first-parent history · test jobs only');
+  for (const { sha, selected, full } of summary.rows) {
+    const reason = full ? ' · ' + full.why + ' ' + JSON.stringify(full.file) : '';
+    console.log(sha.slice(0, 10) + '  ' + (selected.join(', ') || 'no suites') + reason);
+  }
+  console.log(`${summary.comparisons} comparisons · ${summary.scheduled}/${summary.potential} test jobs selected · ${summary.skipped} skipped`);
 }
 
 export function eventDiff(name, payload, sha) {
@@ -423,6 +455,7 @@ const HELP = `GateTally 0.1.0  ·  One required check for selective CI
   node tools/gatetally.mjs init --run "npm ci && npm test"
   node tools/gatetally.mjs sync
   node tools/gatetally.mjs check
+  node tools/gatetally.mjs replay [--last 20] [--json]
   node tools/gatetally.mjs plan --file services/api/app.js [--file ...] [--json]
   node tools/gatetally.mjs plan --base origin/main [--head HEAD] [--direct] [--json]
 
@@ -432,16 +465,21 @@ The default comparison uses a merge base. Use --direct for a push.`;
 function main([cmd, ...args]) {
   if (!cmd || cmd === '--help' || cmd === 'help') return console.log(HELP);
   const string = { type: 'string' }, boolean = { type: 'boolean' };
-  const options = cmd === 'init' ? { run: string } : cmd === 'plan' ? {
+  const options = cmd === 'init' ? { run: string } :
+    cmd === 'replay' ? { last: string, json: boolean } : cmd === 'plan' ? {
     base: string, head: string, direct: boolean, file: { ...string, multiple: true }, json: boolean,
   } : {};
   const { values } = parseArgs({ args, options });
   if (cmd === 'demo') return demo();
   if (cmd === 'init') return init(values.run);
-  assert(['sync', 'check', 'plan', 'ci-plan'].includes(cmd), 'Unknown command. See --help.');
+  assert(['sync', 'check', 'plan', 'ci-plan', 'replay'].includes(cmd), 'Unknown command. See --help.');
   const policy = parsePolicy(readFileSync(POLICY, 'utf8'));
   if (cmd === 'sync') return sync(policy);
   if (cmd === 'ci-plan') return ciPlan(policy);
+  if (cmd === 'replay') {
+    const summary = replay(policy, Number(values.last ?? 20));
+    return values.json ? console.log(JSON.stringify(summary, null, 2)) : showReplay(summary);
+  }
   if (cmd === 'check') {
     check(policy);
     return console.log('Workflow matches ' + POLICY);

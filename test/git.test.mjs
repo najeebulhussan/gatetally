@@ -111,3 +111,40 @@ test('CI reads PR, queue and push events, and writes only trusted identifiers', 
     assert.equal(event(name, payload), 'selected=["contracts","api","web","integration"]\n');
   }
 });
+
+test('replay evaluates current rules on first-parent commits without checking anything out', t => {
+  const x = project(t);
+  x.put('docs/one.md');
+  x.commit();
+  x.git('checkout', '-qb', 'feature');
+  x.put('apps/web/view.ts');
+  x.commit();
+  x.git('checkout', '-q', 'main');
+  x.git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgsign=false', 'merge', '--no-ff', 'feature', '-qm', 'Merge fixture');
+  x.put('services/api/route.js');
+  const sha = x.commit();
+  x.put('not-committed', 'keep me');
+  const r = x.run(['replay', '--last', '20', '--json']);
+  assert.equal(r.status, 0, r.stderr);
+  const summary = JSON.parse(r.stdout);
+  assert.deepEqual(summary.rows.map(row => row.selected), [['api', 'integration'], ['web'], []]);
+  assert.equal(summary.comparisons, 3);
+  assert.equal(summary.scheduled, 3);
+  assert.equal(summary.skipped, 9);
+  assert.equal(summary.potential, 12);
+  assert.equal(x.git('rev-parse', 'HEAD'), sha);
+  assert.equal(readFileSync(x.path('not-committed'), 'utf8'), 'keep me');
+  assert.match(x.run(['replay', '--last', '1']).stdout, /2\/4 test jobs selected/);
+});
+
+test('replay explains a full run and rejects misleading sample sizes', t => {
+  const x = project(t);
+  assert.equal(x.run(['replay']).status, 2);
+  x.put('new-service/module');
+  x.commit();
+  assert.match(x.run(['replay']).stdout, /unmapped path "new-service\/module"/);
+  for (const size of ['0', '1.5', 'NaN', '501']) {
+    assert.equal(x.run(['replay', '--last', size]).status, 2);
+  }
+});

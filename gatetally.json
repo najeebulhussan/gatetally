@@ -1,7 +1,7 @@
 {
   "push": "main",
   "shared": ["package.json", "test/helpers.mjs"],
-  "ignore": ["README.md", "LICENSE", "CONTRIBUTING.md", "SECURITY.md", ".gitignore"],
+  "ignore": ["docs/", "README.md", "LICENSE", "CONTRIBUTING.md", "SECURITY.md", ".gitignore"],
   "jobs": [
     {
       "id": "planner",
