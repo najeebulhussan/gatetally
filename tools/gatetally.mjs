@@ -24,12 +24,13 @@ SOFTWARE.
 */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, copyFileSync, constants, existsSync, mkdirSync, readFileSync,
+import { appendFileSync, copyFileSync, constants, existsSync, lstatSync, mkdirSync, readFileSync,
   realpathSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+const VERSION = '0.2.0';
 const TOOL = 'tools/gatetally.mjs';
 const POLICY = 'gatetally.json';
 const WORKFLOW = '.github/workflows/gatetally.yml';
@@ -77,8 +78,10 @@ function paths(items, label) {
 }
 
 export function validate(policy) {
-  objectKeys(policy, ['jobs', 'shared', 'ignore', 'push'], 'policy');
-  const { jobs, shared = [], ignore = [], push } = policy;
+  objectKeys(policy, ['$schema', 'mode', 'jobs', 'shared', 'ignore', 'push', 'cases'], 'policy');
+  const { jobs, shared = [], ignore = [], push, mode = 'enforce', cases = [] } = policy;
+  assert(policy.$schema === undefined || typeof policy.$schema === 'string', 'Invalid schema reference');
+  assert(['observe', 'enforce'].includes(mode), 'mode must be observe or enforce');
   paths(shared, 'shared');
   paths(ignore, 'ignore');
   if (push !== undefined) {
@@ -107,6 +110,19 @@ export function validate(policy) {
   for (const job of jobs) {
     for (const id of job.affects ?? []) assert(ids.has(id), job.id + ' affects an unknown job');
   }
+  assert(Array.isArray(cases) && cases.length <= 250, 'Use up to 250 policy cases');
+  const names = new Set();
+  for (const item of cases) {
+    objectKeys(item, ['name', 'files', 'expect'], 'case');
+    const { name, files, expect } = item;
+    assert(typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,79}$/.test(name) &&
+      !names.has(name), 'Use unique case names with letters, digits, spaces, dots, dashes or underscores');
+    names.add(name);
+    paths(files, name + '.files');
+    assert(files.every(file => !file.endsWith('/')), name + ' requires concrete file paths');
+    assert(Array.isArray(expect) && expect.every(id => ids.has(id)) &&
+      new Set(expect).size === expect.length, name + ' requires a unique list of known job ids');
+  }
   return policy;
 }
 
@@ -114,8 +130,19 @@ function matches(path, rules) {
   return rules.some(rule => path === rule || (rule.endsWith('/') && path.startsWith(rule)));
 }
 
+function classify(policy, path) {
+  if (matches(path, GLOBAL) || matches(path, policy.shared ?? [])) return { type: 'shared' };
+  const owners = policy.jobs.filter(job => matches(path, job.paths ?? []));
+  if (owners.length) return { type: 'owned', owners };
+  return { type: matches(path, policy.ignore ?? []) ? 'ignored' : 'unmapped' };
+}
+
 export function plan(policy, changes) {
-  const { jobs, ignore = [], shared = [] } = validate(policy);
+  return choose(validate(policy), changes);
+}
+
+function choose(policy, changes) {
+  const { jobs, mode = 'enforce' } = policy;
   const { files, source = 'provided paths', fallback } = changes;
   assert(Array.isArray(files), 'Expected a list of changed paths');
   const reasons = new Map();
@@ -127,14 +154,12 @@ export function plan(policy, changes) {
   for (const job of jobs) if (job.always) select(job.id, 'always');
   for (const path of files) {
     assert(typeof path === 'string' && path.length && !path.includes('\0'), 'Invalid changed path');
-    if (matches(path, GLOBAL) || matches(path, shared)) {
+    const { type, owners } = classify(policy, path);
+    if (type === 'shared') {
       full ??= { why: 'shared or CI file', file: path };
-      continue;
-    }
-    const owners = jobs.filter(job => matches(path, job.paths ?? []));
-    if (owners.length) {
+    } else if (type === 'owned') {
       for (const { id } of owners) select(id, 'path match', path);
-    } else if (matches(path, ignore)) {
+    } else if (type === 'ignored') {
       ignored++;
     } else {
       full ??= { why: 'unmapped path', file: path };
@@ -152,8 +177,96 @@ export function plan(policy, changes) {
   const selected = jobs.map(j => j.id).filter(id => reasons.has(id));
   return {
     source, changed: fallback ? null : files.length, ignored, full, selected,
+    mode, scheduled: mode === 'observe' ? jobs.map(j => j.id) : selected,
     jobs: jobs.map(({ id }) => ({ id, ...reasons.get(id) })),
   };
+}
+
+export function testPolicy(policy) {
+  validate(policy);
+  return (policy.cases ?? []).map(({ name, files, expect }) => {
+    const { selected } = choose(policy, { files });
+    const missing = expect.filter(id => !selected.includes(id));
+    const extra = selected.filter(id => !expect.includes(id));
+    return { name, ok: !missing.length && !extra.length, missing, extra };
+  });
+}
+
+function requireCases(policy) {
+  const failures = testPolicy(policy).filter(c => !c.ok);
+  assert(!failures.length, failures.map(c =>
+    `${c.name} failed. Missing [${c.missing.join(', ')}]. Unexpected [${c.extra.join(', ')}].`).join(' '));
+}
+
+// Analyze the same precedence rules as a live plan without walking untracked files.
+export function coverage(policy, files) {
+  validate(policy);
+  const counts = { owned: 0, shared: 0, ignored: 0, unmapped: 0 };
+  const examples = [];
+  const rules = [
+    ...policy.jobs.flatMap(j => (j.paths ?? []).map(path => ({ field: j.id + '.paths', path }))),
+    ...(policy.shared ?? []).map(path => ({ field: 'shared', path })),
+    ...(policy.ignore ?? []).map(path => ({ field: 'ignore', path })),
+  ];
+  const unused = new Set(rules);
+  const byJob = new Map(policy.jobs.map(j => [j.id, 0]));
+  for (const file of files) {
+    const { type, owners = [] } = classify(policy, file);
+    counts[type]++;
+    if (type === 'unmapped' && examples.length < 10) examples.push(file);
+    for (const { id } of owners) byJob.set(id, byJob.get(id) + 1);
+    for (const rule of unused) {
+      if (!matches(file, [rule.path])) continue;
+      if ((rule.field === 'shared' && type === 'shared') ||
+          (rule.field === 'ignore' && type === 'ignored') ||
+          owners.some(j => rule.field === j.id + '.paths')) unused.delete(rule);
+    }
+  }
+  return { tracked: files.length, counts, byJob: Object.fromEntries(byJob), examples, unused: [...unused] };
+}
+
+function inspect(policy) {
+  const files = readPaths(['ls-files', '--cached', '--deduplicate', '-z']);
+  const data = coverage(policy, files);
+  const cases = testPolicy(policy);
+  const issues = [];
+  const add = (level, code, message) => issues.push({ level, code, message });
+  if (!workflowMatches(policy)) add('error', 'GT001', 'Run sync and review the generated workflow.');
+  if (!existsSync(TOOL) || readFileSync(TOOL, 'utf8').replace(/\r\n/g, '\n') !==
+      readFileSync(SELF, 'utf8').replace(/\r\n/g, '\n')) {
+    add('error', 'GT002', 'The installed CLI is absent or differs from the one running doctor.');
+  }
+  for (const item of cases) {
+    if (!item.ok) add('error', 'GT003', `${item.name} missed [${item.missing}] and added [${item.extra}].`);
+  }
+  for (const file of [POLICY, TOOL, WORKFLOW]) {
+    if (!files.includes(file)) add('warning', 'GT101', 'Stage ' + file + ' so it travels with the repository.');
+  }
+  if (data.counts.unmapped && policy.jobs.some(j => !j.always)) {
+    add('warning', 'GT102', data.counts.unmapped + ' unclassified paths trigger all jobs. Review the examples.');
+  }
+  for (const rule of data.unused) {
+    add('warning', 'GT103', rule.field + ' has no effective tracked match for ' + JSON.stringify(rule.path));
+  }
+  if (!cases.length && policy.jobs.some(j => !j.always)) {
+    add('warning', 'GT104', 'Add policy cases for changes that must run or skip specific jobs.');
+  }
+  return { version: VERSION, mode: policy.mode ?? 'enforce', coverage: data, cases, issues };
+}
+
+function doctor(policy, { json, strict }) {
+  const result = inspect(policy);
+  const { tracked, counts, examples } = result.coverage;
+  if (json) console.log(JSON.stringify(result, null, 2));
+  else {
+    console.log(`GateTally ${VERSION} · ${result.mode} · ${tracked} tracked files`);
+    console.log(Object.entries(counts).map(([k, v]) => v + ' ' + k).join(' · '));
+    console.log(`Policy cases · ${result.cases.filter(c => c.ok).length}/${result.cases.length} passed`);
+    for (const item of result.issues) console.log(item.code, item.level, item.message);
+    for (const file of examples) console.log('  unmapped', JSON.stringify(file));
+    if (!result.issues.length) console.log('All checks passed.');
+  }
+  if (result.issues.some(i => i.level === 'error' || strict)) process.exitCode = 1;
 }
 
 function git(args) {
@@ -165,12 +278,16 @@ function git(args) {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout);
 }
 
-function changedFiles(from, to) {
-  // Disabling rename detection keeps both the removed and the added path.
-  const data = git(['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff',
-    '--no-textconv', '--ignore-submodules=none', from, to, '--']);
-  assert(!data || data.endsWith('\0'), 'Incomplete diff');
+function readPaths(args) {
+  const data = git(args);
+  assert(!data || data.endsWith('\0'), 'Incomplete Git path list');
   return data ? data.slice(0, -1).split('\0') : [];
+}
+
+function changedFiles(...revisions) {
+  // Disabling rename detection keeps both the removed and the added path.
+  return readPaths(['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff',
+    '--no-textconv', '--ignore-submodules=none', ...revisions, '--']);
 }
 
 export function diff(base, head = 'HEAD', direct = false) {
@@ -195,6 +312,7 @@ export function diff(base, head = 'HEAD', direct = false) {
 
 // Compare historical trees without executing old scripts or changing the working tree.
 export function replay(policy, count = 20) {
+  validate(policy);
   assert(Number.isInteger(count) && count > 0 && count <= 500, '--last must be an integer from 1 to 500');
   assert(git(['rev-parse', '--is-shallow-repository']).trim() === 'false',
     'Replay needs a full clone.');
@@ -204,16 +322,17 @@ export function replay(policy, count = 20) {
   let scheduled = 0;
   const rows = commits.slice(0, -1).map((sha, index) => {
     const files = changedFiles(commits[index + 1], sha);
-    const { selected, full, changed } = plan(policy, { files });
+    const { selected, full, changed } = choose(policy, { files });
     scheduled += selected.length;
     return { sha, changed, selected, full };
   });
   const potential = rows.length * policy.jobs.length;
-  return { comparisons: rows.length, scheduled, skipped: potential - scheduled, potential, rows };
+  return { comparisons: rows.length, scheduled, skipped: potential - scheduled, potential,
+    mode: policy.mode ?? 'enforce', rows };
 }
 
 function showReplay(summary) {
-  console.log('Current rules on first-parent history · test jobs only');
+  console.log('Projected selection on first-parent history · test jobs only');
   for (const { sha, selected, full } of summary.rows) {
     const reason = full ? ' · ' + full.why + ' ' + JSON.stringify(full.file) : '';
     console.log(sha.slice(0, 10) + '  ' + (selected.join(', ') || 'no suites') + reason);
@@ -237,43 +356,64 @@ export function eventDiff(name, payload, sha) {
     return { source: name, files: [], fallback: 'full run' };
   }
   const valid = s => typeof s === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(s) && !/^0+$/.test(s);
-  if (!valid(base) || !valid(head) || (direct && head !== sha)) {
+  if (!valid(base) || !valid(head) || !valid(sha) || (direct && head !== sha)) {
     return { source: name, files: [], fallback: 'missing or unexpected event revision' };
   }
-  return diff(base, head, direct);
+  try {
+    assert(git(['rev-parse', 'HEAD']).trim() === sha, 'Checkout mismatch');
+    const comparison = diff(base, head, direct);
+    if (direct || sha === head || comparison.fallback) return comparison;
+    // A base-branch rename can move a PR edit into a different service in the merge tree.
+    const parents = git(['rev-list', '--parents', '-n', '1', sha]).trim();
+    assert(parents === [sha, base, head].join(' '), 'Unexpected PR merge parents');
+    return { source: 'PR and tested merge', files: [...new Set([
+      ...comparison.files, ...changedFiles(base, sha),
+    ])] };
+  } catch {
+    return { source: name, files: [], fallback: 'unverified checkout or merge history' };
+  }
 }
 
 // This function is also embedded in the final job. Keep it self-contained.
 // Only the scheduler's result and a validated list of job ids cross this boundary.
-export function verify(ids, needs) {
+export function verify(ids, needs, required = [], observe = false) {
   const fail = message => ({ ok: false, issues: [message], rows: [] });
   if (needs?.plan?.result !== 'success') return fail('The planner did not succeed.');
-  let selected;
+  let selected, proposed;
   try {
     selected = JSON.parse(needs.plan.outputs.selected);
+    proposed = observe ? JSON.parse(needs.plan.outputs.proposed) : selected;
   } catch {
     return fail('The selection is missing or malformed.');
   }
-  if (!Array.isArray(selected) || new Set(selected).size !== selected.length ||
-      selected.some(id => !ids.includes(id))) return fail('Invalid job selection.');
+  for (const list of [selected, proposed]) {
+    if (!Array.isArray(list) || new Set(list).size !== list.length ||
+        list.some(id => !ids.includes(id))) return fail('Invalid job selection.');
+    if (required.some(id => !list.includes(id))) return fail('An unconditional job was omitted.');
+  }
+  if (observe && selected.length !== ids.length) return fail('Observation requires every job.');
   const issues = [];
   const rows = ids.map(id => {
     const expected = selected.includes(id) ? 'success' : 'skipped';
     const value = needs['test_' + id]?.result;
     const actual = ['success', 'failure', 'cancelled', 'skipped'].includes(value) ? value : 'missing';
     if (actual !== expected) issues.push(`${id} expected ${expected}, got ${actual}.`);
-    return { id, expected, actual };
+    const wouldSkip = observe && !proposed.includes(id);
+    if (wouldSkip && actual === 'failure') issues.push(`The policy would have missed a failure in ${id}.`);
+    return { id, expected, actual, wouldSkip };
   });
-  return { ok: issues.length === 0, issues, rows };
+  return { ok: issues.length === 0, issues, rows, observe };
 }
 
 function report(verdict) {
   const title = verdict.ok ? 'PASS' : 'BLOCK';
   const lines = [`## GateTally · ${title}`, ''];
   if (verdict.rows.length) {
-    lines.push('| Job | Expected | Actual |', '| --- | --- | --- |');
-    for (const { id, expected, actual } of verdict.rows) {
-      lines.push(`| ${id} | ${expected} | ${actual} |`);
+    if (verdict.observe) lines.push('Observation mode ran all jobs. Review any missed failures before enforcing.', '');
+    lines.push('| Job | Policy | Expected | Actual |', '| --- | --- | --- | --- |');
+    for (const { id, expected, actual, wouldSkip } of verdict.rows) {
+      const decision = wouldSkip || expected === 'skipped' ? 'Skip' : 'Run';
+      lines.push(`| ${id} | ${decision} | ${expected} | ${actual} |`);
     }
   }
   lines.push('', ...verdict.issues.map(issue => '- ' + issue), '');
@@ -288,6 +428,8 @@ function indent(text, spaces) {
 export function render(policy) {
   const { jobs, push } = validate(policy);
   const ids = jobs.map(j => j.id);
+  const required = jobs.filter(j => j.always).map(j => j.id);
+  const observe = policy.mode === 'observe';
   const hash = createHash('sha256').update(JSON.stringify(policy)).digest('hex');
   const suites = jobs.map(({ id, run }) => `
   test_${id}:
@@ -310,7 +452,8 @@ ${indent(run.trimEnd(), 10)}
 import { appendFileSync } from 'node:fs';
 ${verify.toString()}
 ${report.toString()}
-const verdict = verify(${JSON.stringify(ids)}, JSON.parse(process.env.RESULTS));
+const verdict = verify(${JSON.stringify(ids)}, JSON.parse(process.env.RESULTS),
+  ${JSON.stringify(required)}, ${observe});
 const output = report(verdict);
 console.log(output);
 appendFileSync(process.env.GITHUB_STEP_SUMMARY, output);
@@ -334,7 +477,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      selected: \${{ steps.choose.outputs.selected }}
+      selected: \${{ steps.choose.outputs.selected }}${observe ? '\n      proposed: ${{ steps.choose.outputs.proposed }}' : ''}
     steps:
       - uses: ${CHECKOUT} # v7.0.1
         with:
@@ -362,13 +505,19 @@ ${indent(gate, 10)}
   return yaml;
 }
 
+function workflowMatches(policy) {
+  return existsSync(WORKFLOW) && readFileSync(WORKFLOW, 'utf8').replace(/\r\n/g, '\n') === render(policy);
+}
+
 function check(policy) {
-  assert(existsSync(WORKFLOW) &&
-    readFileSync(WORKFLOW, 'utf8').replace(/\r\n/g, '\n') === render(policy),
+  requireCases(policy);
+  assert(workflowMatches(policy),
   'Workflow missing or stale. Run node tools/gatetally.mjs sync and commit the result.');
 }
 
 function sync(policy) {
+  requireCases(policy);
+  safeTargets(['.github', '.github/workflows', WORKFLOW]);
   const yaml = render(policy);
   mkdirSync(dirname(WORKFLOW), { recursive: true });
   if (existsSync(WORKFLOW)) {
@@ -387,9 +536,20 @@ function sync(policy) {
   console.log('Wrote ' + WORKFLOW);
 }
 
-function init(run) {
+function safeTargets(paths) {
+  for (const path of paths) {
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    assert(!info?.isSymbolicLink(), 'Refusing to write through symbolic link ' + path);
+    if (info && ['.github', '.github/workflows', 'tools'].includes(path)) {
+      assert(info.isDirectory(), 'Expected a directory at ' + path);
+    }
+  }
+}
+
+function init(run, mode = 'observe') {
   assert(run, 'Pass --run with your test command, for example --run "npm ci && npm test"');
-  const policy = validate({ jobs: [{ id: 'tests', always: true, run }] });
+  const policy = validate({ mode, jobs: [{ id: 'tests', always: true, run }] });
+  safeTargets(['.github', '.github/workflows', WORKFLOW, 'tools', TOOL, POLICY]);
   const installed = existsSync(TOOL) && realpathSync(TOOL) === realpathSync(SELF);
   assert(!existsSync(POLICY) && !existsSync(WORKFLOW) && (!existsSync(TOOL) || installed),
     'Existing installation or conflicting file. No files changed.');
@@ -403,6 +563,7 @@ function init(run) {
 }
 
 function describe(result) {
+  if (result.mode === 'observe') console.log('Observation mode · all jobs run. Proposed decisions follow.');
   const count = result.changed ?? 'unknown';
   console.log(`${result.source} · ${count} changed · ${result.ignored} ignored`);
   if (result.full) console.log('Full suite · ' + result.full.why);
@@ -420,15 +581,123 @@ function ciPlan(policy) {
   // Keep PR-controlled file names out of workflow commands, logs and Markdown.
   const lines = [
     '## GateTally · test plan', '',
-    `${result.changed ?? 'Unknown number of'} changed paths · ${result.ignored} ignored · ${result.selected.length} of ${result.jobs.length} jobs selected`, '',
+    `${result.changed ?? 'Unknown number of'} changed paths · ${result.ignored} ignored · ${result.scheduled.length} of ${result.jobs.length} jobs scheduled`, '',
+    ...(result.mode === 'observe' ? ['Observation mode runs all jobs. The table shows proposed decisions.', ''] : []),
+    `Policy cases passed · ${policy.cases?.length ?? 0}`, '',
     '| Job | Decision | Reason |', '| --- | --- | --- |',
     ...result.jobs.map(j => `| ${j.id} | ${j.why ? 'Run' : 'Skip'} | ${j.why ?? 'unaffected'} |`), '',
   ];
   if (result.full) lines.push('Full suite due to ' + result.full.why + '.', '');
   console.log(lines.join('\n'));
   appendFileSync(env.GITHUB_STEP_SUMMARY, lines.join('\n'));
-  appendFileSync(env.GITHUB_OUTPUT, 'selected=' + JSON.stringify(result.selected) + '\n');
+  appendFileSync(env.GITHUB_OUTPUT, 'selected=' + JSON.stringify(result.scheduled) + '\n');
+  if (result.mode === 'observe') {
+    appendFileSync(env.GITHUB_OUTPUT, 'proposed=' + JSON.stringify(result.selected) + '\n');
+  }
 }
+
+// This offline report only includes validated job IDs, hashes, counts and fixed labels.
+// No scripts, network resources, file paths, commit messages or test commands are embedded.
+function renderReport(policy, sample, audit) {
+  const { rows, comparisons, potential, scheduled, skipped, mode } = sample;
+  const { counts, tracked } = audit.coverage;
+  const percent = (n, total) => total ? Math.round(100 * n / total) : 0;
+  const ids = policy.jobs.map(j => j.id);
+  const labels = { full: 'All suites', partial: 'Some suites', none: 'No suites' };
+  const kind = row => row.selected.length === 0 ? 'none' :
+    row.selected.length === ids.length ? 'full' : 'partial';
+  const count = type => rows.filter(r => kind(r) === type).length;
+  const filters = [['all', 'All commits', comparisons],
+    ...Object.entries(labels).map(([type, label]) => [type, label, count(type)])];
+  const switches = filters.map(([value, label, n]) =>
+    `<input type="radio" name="filter" id="${value}" ${value === 'all' ? 'checked' : ''}>
+     <label for="${value}">${label} <b>${n}</b></label>`).join('');
+  const breakdown = ids.map(id => {
+    const n = rows.filter(r => r.selected.includes(id)).length;
+    return `<li><span>${id}</span><progress aria-label="${id} selected" max="${comparisons}" value="${n}"></progress>
+      <strong>${n} / ${comparisons}</strong></li>`;
+  }).join('');
+  const entries = rows.map(row => {
+    const type = kind(row);
+    const others = ids.filter(id => !row.selected.includes(id));
+    const explanation = row.full?.why ?? (row.changed === 0 ? 'empty comparison' :
+      type === 'none' ? 'ignored paths' : 'job rules');
+    return `<details class="${type}"><summary>
+      <code>${row.sha.slice(0, 10)}</code><span>${row.changed} ${row.changed === 1 ? 'path' : 'paths'}</span>
+      <span class="status">${labels[type]}</span><strong>${row.selected.length} / ${ids.length}</strong></summary>
+      <dl><dt>Reason</dt><dd>${explanation}</dd><dt>Run</dt><dd>${row.selected.join(', ') || 'None'}</dd>
+      <dt>Skip</dt><dd>${others.join(', ') || 'None'}</dd></dl></details>`;
+  }).join('');
+  const hash = createHash('sha256').update(JSON.stringify(policy)).digest('hex').slice(0, 12);
+  const warnings = audit.issues.filter(i => i.level === 'warning').length;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GateTally · CI impact · ${rows[0].sha.slice(0, 10)}</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f3;color:#162b2b;font:16px/1.5 system-ui,sans-serif}
+main{width:min(1110px,92%);margin:auto;padding-bottom:40px}header,footer,.line,.hero,.middle,summary,li{display:flex;align-items:center;justify-content:space-between;gap:16px}
+header{padding:25px 0}header strong{display:flex;align-items:center;gap:10px;font-size:21px;letter-spacing:-.7px}
+.logo{width:28px;height:28px;border-radius:7px;background:linear-gradient(120deg,#006c5c 45%,transparent 46% 55%,#162b2b 56%)}
+code,.meta,li span,dd{font:14px/1.5 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.meta,footer{color:#536866}.hero{background:#102e2e;color:#f4f8f3;padding:36px 40px;border-radius:18px;flex-wrap:wrap}
+h1,h2,p,ul{margin:0}h1{font-size:clamp(29px,4vw,43px);line-height:1.14;letter-spacing:-1.6px}
+h2{font-size:20px;letter-spacing:-.6px}.hero p{color:#c3d9d5;max-width:56ch;margin-top:12px}
+.value{color:#7df0bc;font-size:clamp(50px,6vw,76px);line-height:1.1;font-weight:650;letter-spacing:-3px}
+.metric{display:grid;justify-items:end;color:#c3d9d5}.hero .line{width:100%;justify-content:flex-start;gap:26px;border-top:1px solid #38534f;padding-top:20px;margin-top:10px;flex-wrap:wrap}
+.line b{margin-right:6px}.middle{align-items:stretch;margin:22px 0}.panel{padding:25px 28px;border:1px solid #d8e0dc;border-radius:15px;background:white;min-width:0}
+.middle .panel:first-child{flex:1.55}.middle .panel:last-child{flex:1}
+ul{list-style:none;padding:0;margin-top:20px}li{padding:7px 0;font-size:14px}li span{width:32%}li strong{min-width:66px;text-align:right}
+progress{appearance:none;border:0;background:#edf1ef;height:9px;border-radius:4px;flex:1;width:100%;color:#00856d;overflow:hidden}
+progress::-webkit-progress-bar{background:#edf1ef}progress::-webkit-progress-value{background:#00856d;border-radius:4px}progress::-moz-progress-bar{background:#00856d}
+.tree{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:18px 0}.tree strong{font-size:22px;display:block;color:#152d2c}
+.tree span,.sub,details span,footer{color:#516564;font-size:14px}.sub{margin:6px 0 17px}
+label{display:inline-block;position:relative;padding:8px 12px;margin:0 5px 8px 0;border:1px solid #cbd6d1;border-radius:8px;cursor:pointer;font-size:14px}
+label b{font-weight:550;margin-left:5px}input{position:absolute;opacity:0;width:1px;height:1px}
+input:checked+label{background:#153c39;color:white;border-color:#153c39}input:focus-visible+label,summary:focus-visible{outline:3px solid #ba6500;outline-offset:2px}
+#full:checked~details:not(.full),#partial:checked~details:not(.partial),#none:checked~details:not(.none){display:none}
+.empty{display:none;padding:14px 0}#full:checked~.empty.full,#partial:checked~.empty.partial,#none:checked~.empty.none{display:block}
+details{border-top:1px solid #e2e8e4}summary{list-style:none;cursor:pointer;display:grid;grid-template-columns:1.3fr 1fr 1fr auto 18px;padding:15px 4px}
+summary::-webkit-details-marker{display:none}summary:after{content:'+';font-size:18px;color:#3d635e}
+details[open] summary:after{content:'−'}summary:hover{background:#f5faf8}.status{font-weight:600}.partial .status{color:#007863}
+.full .status{color:#97520e}dl{display:grid;grid-template-columns:80px 1fr;gap:8px;background:#f3f7f5;padding:18px;margin:0 0 15px;border-radius:10px}dd{margin:0}
+dt{font-size:14px;font-weight:650}footer{margin:22px 0;flex-wrap:wrap}
+@media(max-width:760px){.middle{flex-direction:column}.panel,.hero{padding:20px}.metric{justify-items:start}.hero .line{gap:12px}
+header{align-items:start}.meta{font-size:12px;text-align:right}summary{grid-template-columns:1fr 1fr auto 12px;gap:8px}summary span:first-of-type{display:none}
+summary code,summary span,summary strong{font-size:12px}.tree{gap:6px}.hero p{font-size:15px}label{font-size:13px;padding:7px}}
+@media print{body{background:white}label,input{display:none}.hero,.hero p,.metric,.value{background:white;color:#133}details,.panel{break-inside:avoid}}
+</style></head><body><main>
+<header><strong><span class="logo"></span>GateTally</strong><span class="meta">${mode} · ${rows[0].sha.slice(0, 10)}</span></header>
+<section class="hero"><div><h1>CI impact report</h1>
+<p>Current rules select ${scheduled} of ${potential} possible test jobs across ${comparisons} first-parent comparisons.
+${mode === 'observe' ? 'Observation mode still runs every suite.' : 'The projection excludes planner and gate jobs.'}</p></div>
+<div class="metric"><div class="value">${percent(skipped, potential)}%</div>of test jobs could skip</div>
+<div class="line"><span><b>${scheduled}</b> selected</span><span><b>${skipped}</b> skipped</span><span><b>${count('full')}</b> full runs</span></div></section>
+<div class="middle"><section class="panel"><h2>Suite selection</h2><p class="sub">Commits that would trigger each suite</p><ul>${breakdown}</ul></section>
+<section class="panel"><h2>File coverage</h2><div class="tree">${Object.entries(counts).map(([key, n]) =>
+  `<span><strong>${n}</strong>${key}</span>`).join('')}</div>
+<p class="sub">${tracked} tracked files · ${audit.cases.length} policy cases passed</p>
+<p>${warnings ? `Review ${warnings} warnings with <code>doctor</code>.` : 'No policy warnings.'}</p></section></div>
+<section class="panel"><h2>Commit history</h2><p class="sub">Expand a commit to inspect the proposed jobs. Newest first.</p>
+${switches}
+${filters.filter(f => !f[2]).map(([type]) => `<p class="empty ${type}">No commits match this filter.</p>`).join('')}
+${entries}</section>
+<footer><span>Counts estimate test selection, not runner minutes or billing.</span><code>v${VERSION} · policy ${hash}</code></footer>
+</main></body></html>\n`;
+}
+
+function saveReport(policy, options) {
+  const out = options.out ?? 'gatetally-report.html';
+  assert(/\.html$/i.test(out), '--out requires an HTML file name');
+  requireCases(policy);
+  const audit = inspect(policy);
+  assert(!audit.issues.some(i => i.level === 'error'), 'Resolve doctor errors before generating a report.');
+  const sample = replay(policy, Number(options.last ?? 20));
+  writeFileSync(out, renderReport(policy, sample, audit), { flag: 'wx', mode: 0o600 });
+  console.log('Saved ' + JSON.stringify(out));
+}
+
 
 function demo() {
   const policy = { ignore: ['docs/'], jobs: [
@@ -449,13 +718,16 @@ function demo() {
   console.log('After the API test passes\n' + report(verify(ids, needs)));
 }
 
-const HELP = `GateTally 0.1.0  ·  One required check for selective CI
+const HELP = `GateTally ${VERSION}  ·  One required check for selective CI
 
   node tools/gatetally.mjs demo
-  node tools/gatetally.mjs init --run "npm ci && npm test"
+  node tools/gatetally.mjs init --run "npm ci && npm test" [--mode observe|enforce]
   node tools/gatetally.mjs sync
   node tools/gatetally.mjs check
+  node tools/gatetally.mjs doctor [--strict] [--json]
+  node tools/gatetally.mjs report [--last 20] [--out gatetally-report.html]
   node tools/gatetally.mjs replay [--last 20] [--json]
+  node tools/gatetally.mjs plan --staged [--json]
   node tools/gatetally.mjs plan --file services/api/app.js [--file ...] [--json]
   node tools/gatetally.mjs plan --base origin/main [--head HEAD] [--direct] [--json]
 
@@ -464,16 +736,23 @@ The default comparison uses a merge base. Use --direct for a push.`;
 
 function main([cmd, ...args]) {
   if (!cmd || cmd === '--help' || cmd === 'help') return console.log(HELP);
+  if (cmd === '--version' || cmd === '-v') return console.log(VERSION);
   const string = { type: 'string' }, boolean = { type: 'boolean' };
-  const options = cmd === 'init' ? { run: string } :
-    cmd === 'replay' ? { last: string, json: boolean } : cmd === 'plan' ? {
-    base: string, head: string, direct: boolean, file: { ...string, multiple: true }, json: boolean,
-  } : {};
+  const options = {
+    init: { run: string, mode: string },
+    doctor: { strict: boolean, json: boolean },
+    report: { last: string, out: string },
+    replay: { last: string, json: boolean },
+    plan: { base: string, head: string, direct: boolean, staged: boolean,
+      file: { ...string, multiple: true }, json: boolean },
+  }[cmd] ?? {};
   const { values } = parseArgs({ args, options });
   if (cmd === 'demo') return demo();
-  if (cmd === 'init') return init(values.run);
-  assert(['sync', 'check', 'plan', 'ci-plan', 'replay'].includes(cmd), 'Unknown command. See --help.');
+  if (cmd === 'init') return init(values.run, values.mode);
+  assert(['sync', 'check', 'plan', 'ci-plan', 'replay', 'doctor', 'report'].includes(cmd), 'Unknown command. See --help.');
   const policy = parsePolicy(readFileSync(POLICY, 'utf8'));
+  if (cmd === 'report') return saveReport(policy, values);
+  if (cmd === 'doctor') return doctor(policy, values);
   if (cmd === 'sync') return sync(policy);
   if (cmd === 'ci-plan') return ciPlan(policy);
   if (cmd === 'replay') {
@@ -484,9 +763,11 @@ function main([cmd, ...args]) {
     check(policy);
     return console.log('Workflow matches ' + POLICY);
   }
-  assert(values.file ? !(values.base || values.head || values.direct) : values.base,
-    'Provide --file paths or a --base revision.');
-  const changes = values.file ? { files: values.file } : diff(values.base, values.head, values.direct);
+  assert([values.file, values.staged, values.base].filter(Boolean).length === 1 &&
+    (values.base || !(values.direct || values.head)), 'Choose --file, --staged or --base.');
+  const changes = values.file ? { files: values.file } : values.staged ?
+    { source: 'staged changes', files: changedFiles('--cached') } :
+    diff(values.base, values.head, values.direct);
   const result = plan(policy, changes);
   if (values.json) console.log(JSON.stringify(result, null, 2));
   else describe(result);

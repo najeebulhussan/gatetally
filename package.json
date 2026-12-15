@@ -1,15 +1,31 @@
 {
   "name": "gatetally",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "One required GitHub Actions check that accounts for every selected test",
   "private": true,
   "type": "module",
   "license": "MIT",
   "repository": "github:najeebulhussan/gatetally",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "test": "node --test test/*.test.mjs && node tools/gatetally.mjs check",
     "demo": "node tools/gatetally.mjs demo",
-    "sync": "node tools/gatetally.mjs sync"
-  }
+    "sync": "node tools/gatetally.mjs sync",
+    "doctor": "node tools/gatetally.mjs doctor --strict",
+    "test:package": "node scripts/verify-package.mjs",
+    "demo:report": "node scripts/sample-report.mjs"
+  },
+  "bin": {
+    "gatetally": "tools/gatetally.mjs"
+  },
+  "files": [
+    "tools/gatetally.mjs",
+    "docs/guide.md",
+    "examples/monorepo.json",
+    "gatetally.schema.json",
+    "SECURITY.md",
+    "CHANGELOG.md"
+  ]
 }

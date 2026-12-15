@@ -1,22 +1,105 @@
 {
+  "$schema": "./gatetally.schema.json",
+  "mode": "enforce",
   "push": "main",
-  "shared": ["package.json", "test/helpers.mjs"],
-  "ignore": ["docs/", "README.md", "LICENSE", "CONTRIBUTING.md", "SECURITY.md", ".gitignore"],
+  "shared": [
+    "package.json",
+    "test/helpers.mjs",
+    "gatetally.schema.json",
+    "scripts/"
+  ],
+  "ignore": [
+    "docs/",
+    "README.md",
+    "LICENSE",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    ".gitignore",
+    "CHANGELOG.md"
+  ],
   "jobs": [
     {
       "id": "planner",
-      "paths": ["test/plan.test.mjs", "examples/"],
+      "paths": [
+        "test/plan.test.mjs",
+        "examples/"
+      ],
       "run": "node --test test/plan.test.mjs"
     },
     {
       "id": "git",
-      "paths": ["test/git.test.mjs"],
+      "paths": [
+        "test/git.test.mjs"
+      ],
       "run": "node --test test/git.test.mjs"
     },
     {
       "id": "workflow",
-      "paths": ["test/workflow.test.mjs"],
+      "paths": [
+        "test/workflow.test.mjs"
+      ],
       "run": "node --test test/workflow.test.mjs"
+    },
+    {
+      "id": "rollout",
+      "paths": [
+        "test/rollout.test.mjs",
+        "test/report.test.mjs"
+      ],
+      "run": "node --test test/rollout.test.mjs test/report.test.mjs\nnpm run test:package"
+    }
+  ],
+  "cases": [
+    {
+      "name": "Documentation",
+      "files": [
+        "docs/guide.md"
+      ],
+      "expect": []
+    },
+    {
+      "name": "Ownership changes",
+      "files": [
+        "test/plan.test.mjs"
+      ],
+      "expect": [
+        "planner"
+      ]
+    },
+    {
+      "name": "Multi-suite review",
+      "files": [
+        "test/git.test.mjs",
+        "test/rollout.test.mjs"
+      ],
+      "expect": [
+        "git",
+        "rollout"
+      ]
+    },
+    {
+      "name": "New top-level file",
+      "files": [
+        "unknown.config"
+      ],
+      "expect": [
+        "planner",
+        "git",
+        "workflow",
+        "rollout"
+      ]
+    },
+    {
+      "name": "Workflow edit",
+      "files": [
+        ".github/workflows/gatetally.yml"
+      ],
+      "expect": [
+        "planner",
+        "git",
+        "workflow",
+        "rollout"
+      ]
     }
   ]
 }
