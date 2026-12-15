@@ -177,3 +177,30 @@ test('a target branch rename selects both owners and a wrong checkout runs all j
   assert.equal(run(head, base), 'selected=["old","new","other"]');
   assert.equal(run(merge, head), 'selected=["old","new","other"]');
 });
+
+test('doctor catches a different vendored CLI and exposes actionable installation warnings', t => {
+  const x = sandbox(t);
+  const init = x.run(['init', '--mode', 'enforce', '--run', 'make test']);
+  assert.equal(init.status, 0, init.stderr);
+  const observe = JSON.parse(x.run(['doctor', '--json']).stdout);
+  assert.equal(observe.mode, 'enforce');
+  assert.deepEqual(observe.issues.map(issue => issue.code), ['GT101', 'GT101', 'GT101']);
+  x.commit();
+  x.put('tools/gatetally.mjs', 'throw new Error("this copy must not be executed")');
+  const r = x.run(['doctor', '--json']);
+  assert.equal(r.status, 1);
+  assert.deepEqual(JSON.parse(r.stdout).issues.map(issue => issue.code), ['GT002']);
+});
+
+test('workflow pins always jobs even when handed a valid but incomplete selection',
+  { skip: process.platform === 'win32' }, t => {
+    const x = sandbox(t);
+    const yaml = render({ jobs: [{ id: 'audit', always: true, run: 'make audit' }] });
+    const script = yaml.split('        run: |\n').at(-1).replace(/^ {10}/gm, '');
+    const needs = { plan: { result: 'success', outputs: { selected: '[]' } },
+      test_audit: { result: 'skipped' } };
+    const result = spawnSync('bash', ['-e'], { input: script, cwd: x.root, encoding: 'utf8',
+      env: { ...process.env, RESULTS: JSON.stringify(needs), GITHUB_STEP_SUMMARY: x.path('summary') } });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /unconditional job was omitted/);
+  });
